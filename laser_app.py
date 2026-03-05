@@ -63,64 +63,52 @@ class LaserData:
         return amps
 
     def compute_psd(self, bandwidth_khz: float) -> Tuple[np.ndarray, np.ndarray]:
-        """Compute spectral power density (SPD) from spectrum data.
-        
-        Поскольку входные данные - это уже готовый спектр (не временной сигнал),
-        используем адаптированную формулу на основе алгоритма spd_calc1 из script_las.m:
-        
-        В Matlab для временного сигнала: SPD = sqrt(2 * mean_spectrum) / L
-        где mean_spectrum = |FFT/fd|^2 усреднённый по фрагментам.
-        
-        Для готового спектра амплитуд A(f) в радианах:
-        SPD(f) = sqrt(2) * A(f) / L [rad/sqrt(Hz)]
-        
-        Returns (frequencies_khz, spd_values in rad/sqrt(Hz)).
+        """Compute power spectral density by integrating amplitude^2 in bands.
+
+        Returns (center_frequencies_khz, psd_values).
+        PSD = sqrt( sum(amplitude^2) / bandwidth ) for each band.
         """
-        freqs_khz = self.get_frequencies_khz()
-        amps = self.amplitudes.copy()  # Амплитуды спектра в радианах
-        
-        # Filter out 0-2 Hz (0-0.002 кГц)
-        mask = freqs_khz > 0.002
-        freqs_khz = freqs_khz[mask]
+        freqs = self.get_frequencies_khz()
+        amps = self.get_display_amplitudes()
+
+        # Filter out 0-2 Hz
+        mask = freqs > 0.002
+        freqs = freqs[mask]
         amps = amps[mask]
-        
-        if bandwidth_khz <= 0 or len(freqs_khz) == 0:
+
+        if bandwidth_khz <= 0 or len(freqs) == 0:
             return np.array([]), np.array([])
-        
-        # Вычисляем SPD для каждой частоты: SPD = sqrt(2) * A / L
-        spd_vals = np.sqrt(2.0) * amps / self.optical_length
-        
-        # Теперь группируем по полосам bandwidth для таблицы
-        freq_min = freqs_khz.min()
-        freq_max = freqs_khz.max()
-        
+
+        freq_min = freqs.min()
+        freq_max = freqs.max()
+
         centers = []
-        spd_grouped = []
-        
+        psd_vals = []
+
         center = freq_min + bandwidth_khz / 2.0
         while center <= freq_max - bandwidth_khz / 2.0:
             low = center - bandwidth_khz / 2.0
             high = center + bandwidth_khz / 2.0
-            band_mask = (freqs_khz >= low) & (freqs_khz < high)
-            band_spd = spd_vals[band_mask]
-            
-            if len(band_spd) > 0:
-                # Усредняем SPD в полосе
-                spd_avg = np.mean(band_spd)
+            band_mask = (freqs >= low) & (freqs < high)
+            band_amps = amps[band_mask]
+
+            if len(band_amps) > 0:
+                # PSD: RMS of amplitudes in band, normalized by sqrt(bandwidth)
+                psd = np.sqrt(np.sum(band_amps ** 2) / len(band_amps)) / np.sqrt(bandwidth_khz)
                 centers.append(center)
-                spd_grouped.append(spd_avg)
-            
+                psd_vals.append(psd)
+
             center += bandwidth_khz
-        
-        return np.array(centers), np.array(spd_grouped)
+
+        return np.array(centers), np.array(psd_vals)
     
     def _compute_psd_simple(self, bandwidth_khz: float) -> Tuple[np.ndarray, np.ndarray]:
-        """Упрощенный расчет SPD для случаев когда данных меньше 1 секунды.
+        """Упрощенный расчет PSD для случаев когда данных меньше 1 секунды.
         
-        Для готового спектра: SPD = sqrt(2) * A / L [rad/sqrt(Hz)]
+        PSD = sqrt( sum(amplitude^2) / bandwidth ) для каждой полосы.
         """
         freqs = self.get_frequencies_khz()
-        amps = self.amplitudes.copy()
+        amps = self.get_display_amplitudes()
         
         # Filter out 0-2 Hz (0-0.002 кГц)
         mask = freqs > 0.002
@@ -130,38 +118,35 @@ class LaserData:
         if bandwidth_khz <= 0 or len(freqs) == 0:
             return np.array([]), np.array([])
         
-        # Вычисляем SPD для каждой частоты: SPD = sqrt(2) * A / L
-        spd_vals = np.sqrt(2.0) * amps / self.optical_length
-        
         freq_min = freqs.min()
         freq_max = freqs.max()
         
         centers = []
-        spd_grouped = []
+        psd_grouped = []
         
         center = freq_min + bandwidth_khz / 2.0
         while center <= freq_max - bandwidth_khz / 2.0:
             low = center - bandwidth_khz / 2.0
             high = center + bandwidth_khz / 2.0
             band_mask = (freqs >= low) & (freqs < high)
-            band_spd = spd_vals[band_mask]
+            band_amps = amps[band_mask]
             
-            if len(band_spd) > 0:
-                spd_avg = np.mean(band_spd)
+            if len(band_amps) > 0:
+                psd = np.sqrt(np.sum(band_amps ** 2) / len(band_amps)) / np.sqrt(bandwidth_khz)
                 centers.append(center)
-                spd_grouped.append(spd_avg)
+                psd_grouped.append(psd)
             
             center += bandwidth_khz
         
-        return np.array(centers), np.array(spd_grouped)
+        return np.array(centers), np.array(psd_grouped)
 
     def compute_psd_at_frequency(self, center_khz: float, bandwidth_khz: float) -> float:
-        """Compute SPD at a specific center frequency in rad/sqrt(Hz).
+        """Compute PSD at a specific center frequency.
         
-        Для готового спектра: SPD = sqrt(2) * A / L [rad/sqrt(Hz)]
+        PSD = sqrt( sum(amplitude^2) / len(band) ) / sqrt(bandwidth)
         """
         freqs = self.get_frequencies_khz()
-        amps = self.amplitudes.copy()
+        amps = self.get_display_amplitudes()
         
         mask = freqs > 0.002
         freqs = freqs[mask]
@@ -178,9 +163,7 @@ class LaserData:
         if len(band_amps) == 0:
             return 0.0
         
-        # Для готового спектра: SPD = sqrt(2) * mean(A) / L
-        mean_amp = np.mean(band_amps)
-        return np.sqrt(2.0) * mean_amp / self.optical_length
+        return np.sqrt(np.sum(band_amps ** 2) / len(band_amps)) / np.sqrt(bandwidth_khz)
 
 
 class NoSIPrefixAxisItem(pg.AxisItem):
@@ -282,16 +265,19 @@ class InteractivePlotWidget(PlotWidget):
             idx = np.argmin(np.abs(freqs - x_val))
             if idx < len(freqs):
                 freq = freqs[idx]
-                val = vals[idx]  # val в rad/sqrt(Hz)
+                val = vals[idx]  # val в rad/sqrt(kHz) из compute_psd
+                
+                # Переводим в rad/sqrt(Hz) для отображения
+                val_hz = val * np.sqrt(1000)
                 
                 # Формируем строку для отображения в зависимости от единиц
                 if self.current_spd_unit == "dB":
-                    # dB относительно 1 rad/sqrt(Hz): 20*log10(val)
-                    val_db = 20 * np.log10(max(val, 1e-30))
+                    # dB относительно 1 rad/sqrt(Hz): 20*log10(val_hz)
+                    val_db = 20 * np.log10(max(val_hz, 1e-30))
                     msg = f"{laser_name}\nf = {freq:.3f} кГц\nSPD = {val_db:.2f} дБ отн. рад/Гц^(1/2)"
                 else:
                     # мкрад/sqrt(Hz)
-                    val_urad = val * 1e6  # переводим из rad в мкрад
+                    val_urad = val_hz * 1e6  # переводим из rad в мкрад
                     msg = f"{laser_name}\nf = {freq:.3f} кГц\nSPD = {val_urad:.4f} мкрад/Гц^(1/2)"
                 
                 QMessageBox.information(self, "Значение СПШ", msg)
@@ -351,30 +337,35 @@ class InteractivePlotWidget(PlotWidget):
         self.color_index = 0
 
     def add_psd_plot(self, laser_data: LaserData, bandwidth_khz: float) -> None:
-        """Add a SPD plot for a laser in rad/sqrt(Hz).
+        """Add a PSD plot for a laser.
         
         Отображение в мкрад/Гц^(1/2) или дБ отн. рад/Гц^(1/2) в зависимости от current_spd_unit.
-        Данные в кэше сохраняются в rad/sqrt(Hz) для корректного отображения при клике.
+        Данные в кэше сохраняются в тех же единицах, что и возвращает compute_psd.
         Оформление графика как в Matlab script_las.m: логарифмическая шкала по X, 
         подписи осей 'Частота, Гц' и 'СПШ, дБ отн. рад/√Гц' (или 'SPD, urad/sqrt(Hz)').
         """
-        centers, spd_vals = laser_data.compute_psd(bandwidth_khz)
+        centers, psd_vals = laser_data.compute_psd(bandwidth_khz)
         if len(centers) == 0:
             return
         
-        # Сохраняем данные для отображения по клику (в rad/sqrt(Hz))
-        self.spd_data_cache[laser_data.name] = (centers.copy(), spd_vals.copy())
+        # Сохраняем данные для отображения по клику (в тех же единицах, что и psd_vals)
+        self.spd_data_cache[laser_data.name] = (centers.copy(), psd_vals.copy())
         
         # Преобразуем значения в зависимости от текущей единицы измерения
-        display_vals = spd_vals.copy()
+        display_vals = psd_vals.copy()
         if self.current_spd_unit == "urad":
-            # Переводим из rad/sqrt(Hz) в мкрад/sqrt(Hz) (микрорадианы)
-            display_vals = spd_vals * 1e6
+            # Значения уже в нужных единицах (rad/sqrt(Hz) * 1e6 = мкрад/sqrt(Hz))
+            # Но compute_psd возвращает значения в rad/sqrt(kHz), нужно перевести
+            # PSD = sqrt(sum(A^2)/N) / sqrt(bandwidth_khz) [rad/sqrt(kHz)]
+            # Для перевода в rad/sqrt(Hz): умножаем на sqrt(1000) ≈ 31.62
+            # Затем для мкрад: умножаем на 1e6
+            display_vals = psd_vals * np.sqrt(1000) * 1e6
             y_label = 'SPD, мкрад/Гц^(1/2)'
         else:  # dB
-            # Переводим в дБ относительно 1 rad/sqrt(Hz): 20*log10(val)
-            # В Matlab: 20*log10(SS/L), где SS/L - это rad/sqrt(Hz)
-            display_vals = 20 * np.log10(np.maximum(spd_vals, 1e-30))
+            # Переводим в дБ относительно 1 rad/sqrt(Hz)
+            # Сначала переводим из rad/sqrt(kHz) в rad/sqrt(Hz)
+            psd_hz = psd_vals * np.sqrt(1000)
+            display_vals = 20 * np.log10(np.maximum(psd_hz, 1e-30))
             y_label = 'СПШ, дБ отн. рад/Гц^(1/2)'
         
         display_vals = np.maximum(display_vals, -200)  # Защита от слишком малых значений
@@ -762,10 +753,13 @@ class LaserSpectrumApp(QMainWindow):
             
             for col_idx, lname in enumerate(laser_names):
                 laser = self.lasers[lname]
-                spd_val = laser.compute_psd_at_frequency(freq, bandwidth)
-                # В таблице отображаем в urad/sqrt(Hz) (умножаем на 1e6)
-                spd_urad = spd_val * 1e6
-                val_item = QTableWidgetItem(f"{spd_urad:.6e}")
+                psd_val = laser.compute_psd_at_frequency(freq, bandwidth)
+                # В таблице отображаем в urad/sqrt(Hz)
+                # compute_psd_at_frequency возвращает значения в rad/sqrt(kHz)
+                # Для перевода в rad/sqrt(Hz): умножаем на sqrt(1000)
+                # Затем для мкрад: умножаем на 1e6
+                psd_urad = psd_val * np.sqrt(1000) * 1e6
+                val_item = QTableWidgetItem(f"{psd_urad:.6e}")
                 val_item.setFlags(val_item.flags() & ~Qt.ItemIsEditable)
                 self.psd_results_table.setItem(row_idx, col_idx + 1, val_item)
         
