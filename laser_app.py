@@ -33,14 +33,19 @@ SAMPLING_FREQ_KHZ = 250.0
 class LaserData:
     """Class to store laser spectrum data."""
     
-    def __init__(self, name: str, optical_length: float, amplitudes: np.ndarray):
+    def __init__(self, name: str, T_value: float, amplitudes: np.ndarray):
         self.name = name
-        self.optical_length = optical_length
+        self.T_value = T_value  # T in microseconds
         self.amplitudes = amplitudes.copy()
-        self.normalized = False
+        self.normalized = True  # Normalization enabled by default
         self.smoothing_enabled = False
         self.smoothing_window = 5
         self.file_path = ""
+        
+    @property
+    def optical_length(self) -> float:
+        """Calculate optical length L = T * 3*10^8 * 10^-9 = T * 0.3"""
+        return self.T_value * 0.3
         
     def get_frequencies_khz(self) -> np.ndarray:
         """Calculate frequency values for the spectrum in kHz."""
@@ -158,6 +163,9 @@ class NoSIPrefixAxisItem(pg.AxisItem):
 class InteractivePlotWidget(PlotWidget):
     """Custom plot widget with enhanced interactivity."""
     
+    PSD_UNITS_LINEAR = "rad/√Hz"
+    PSD_UNITS_DB = "dB (20*log10)"
+    
     def __init__(self, parent=None):
         x_axis = NoSIPrefixAxisItem(orientation='bottom')
         y_axis = NoSIPrefixAxisItem(orientation='left')
@@ -187,6 +195,18 @@ class InteractivePlotWidget(PlotWidget):
                 self.legend.setFlag(self.legend.GraphicsItemFlag.ItemIsMovable, True)
             except Exception:
                 pass
+        
+        # PSD units toggle button (for PSD mode only)
+        self.psd_units_combo = QComboBox()
+        self.psd_units_combo.addItem(self.PSD_UNITS_LINEAR)
+        self.psd_units_combo.addItem(self.PSD_UNITS_DB)
+        self.psd_units_combo.setVisible(False)
+        self.psd_units_combo.currentTextChanged.connect(self.on_psd_units_changed)
+        
+        # Store current PSD data for re-plotting with different units
+        self.current_psd_data: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+        self.current_psd_bandwidth: float = 1.0
+        self.current_psd_units: str = self.PSD_UNITS_LINEAR
         
     def get_next_color(self):
         color = self.colors[self.color_index % len(self.colors)]
@@ -246,17 +266,65 @@ class InteractivePlotWidget(PlotWidget):
         if len(centers) == 0:
             return
         
-        psd_vals = np.maximum(psd_vals, 1e-10)
+        # Store raw PSD values (in rad/√Hz) for unit conversion
+        self.current_psd_data[laser_data.name] = (centers.copy(), psd_vals.copy())
+        self.current_psd_bandwidth = bandwidth_khz
+        
+        # Apply current unit transformation
+        display_vals = self._convert_psd_units(psd_vals)
         
         color = self.get_next_color()
         
         plot_item = self.plot(
-            centers, psd_vals,
+            centers, display_vals,
             name=laser_data.name,
             pen=pg.mkPen(color=color, width=2)
         )
         
         self.plot_items[laser_data.name] = plot_item
+    
+    def _convert_psd_units(self, psd_vals: np.ndarray) -> np.ndarray:
+        """Convert PSD values to current display units."""
+        if self.current_psd_units == self.PSD_UNITS_DB:
+            # Convert to dB: 20*log10(PSD)
+            psd_vals = np.maximum(psd_vals, 1e-10)
+            return 20.0 * np.log10(psd_vals)
+        return psd_vals
+    
+    def on_psd_units_changed(self, units: str) -> None:
+        """Handle PSD units change."""
+        self.current_psd_units = units
+        
+        # Update Y-axis label
+        if units == self.PSD_UNITS_DB:
+            self.setLabel('left', 'PSD, dB')
+        else:
+            self.setLabel('left', 'PSD, rad/√Hz')
+        
+        # Re-plot all PSD data with new units
+        for name in list(self.plot_items.keys()):
+            if name in self.current_psd_data:
+                centers, raw_psd_vals = self.current_psd_data[name]
+                display_vals = self._convert_psd_units(raw_psd_vals)
+                self.plot_items[name].setData(centers, display_vals)
+        
+        # Refresh axis ranges if needed
+        self.autoRange(axis='y')
+    
+    def set_psd_mode(self, is_psd_mode: bool) -> None:
+        """Show/hide PSD units combo based on plot mode."""
+        self.psd_units_combo.setVisible(is_psd_mode)
+        if is_psd_mode:
+            if self.current_psd_units == self.PSD_UNITS_DB:
+                self.setLabel('left', 'PSD, dB')
+            else:
+                self.setLabel('left', 'PSD, rad/√Hz')
+        else:
+            self.setLabel('left', 'Amplitude, rad')
+    
+    def clear_psd_data(self) -> None:
+        """Clear stored PSD data."""
+        self.current_psd_data.clear()
 
     def reset_zoom(self) -> None:
         """Reset zoom to default range."""
@@ -330,6 +398,13 @@ class LaserSpectrumApp(QMainWindow):
         # Plot widget
         self.plot_widget = InteractivePlotWidget()
         plot_vlayout.addWidget(self.plot_widget)
+        
+        # Add PSD units combo to the plot area (right side of plot)
+        psd_units_layout = QHBoxLayout()
+        psd_units_layout.addStretch()
+        psd_units_layout.addWidget(QLabel("PSD Units:"))
+        psd_units_layout.addWidget(self.plot_widget.psd_units_combo)
+        plot_vlayout.addLayout(psd_units_layout)
         
         left_splitter.addWidget(plot_container)
         
@@ -508,17 +583,18 @@ class LaserSpectrumApp(QMainWindow):
         if mode_text == self.PLOT_PSD:
             self.psd_panel.setVisible(True)
             self.plot_widget.setTitle('Spectral Power Density')
-            self.plot_widget.setLabel('left', 'PSD, rad/sqrt(kHz)')
+            self.plot_widget.set_psd_mode(True)
         else:
             self.psd_panel.setVisible(False)
             self.plot_widget.setTitle('Laser Source Spectrum')
-            self.plot_widget.setLabel('left', 'Amplitude, rad')
+            self.plot_widget.set_psd_mode(False)
         
         self.refresh_plot()
     
     def refresh_plot(self) -> None:
         """Redraw all plots based on current mode."""
         self.plot_widget.clear_all_plots()
+        self.plot_widget.clear_psd_data()
         
         if self.current_plot_mode == self.PLOT_SPECTRUM:
             for laser in self.lasers.values():
@@ -622,15 +698,15 @@ class LaserSpectrumApp(QMainWindow):
             
             if len(parts) != 2:
                 QMessageBox.warning(self, "Error",
-                    "Invalid filename format.\nUse: 'Laser Name_optical_length.txt'")
+                    "Invalid filename format.\nUse: 'Laser Name_T.txt' where T is in microseconds")
                 return
             
             laser_name = parts[0]
             try:
-                optical_length = float(parts[1].replace(',', '.'))
+                T_value = float(parts[1].replace(',', '.'))
             except ValueError:
                 QMessageBox.warning(self, "Error",
-                    "Could not parse optical length from filename.")
+                    "Could not parse T value from filename.")
                 return
             
             with open(file_path, 'r', encoding='utf-8') as f:
@@ -652,7 +728,7 @@ class LaserSpectrumApp(QMainWindow):
             
             amplitudes = np.array(amplitudes)
             
-            laser_data = LaserData(laser_name, optical_length, amplitudes)
+            laser_data = LaserData(laser_name, T_value, amplitudes)
             laser_data.file_path = file_path
             
             self.lasers[laser_name] = laser_data
@@ -665,9 +741,10 @@ class LaserSpectrumApp(QMainWindow):
                 bandwidth = self.bandwidth_input.value()
                 self.plot_widget.add_psd_plot(laser_data, bandwidth)
             
+            optical_length = laser_data.optical_length
             QMessageBox.information(self, "Success",
                 f"Spectrum '{laser_name}' loaded.\n"
-                f"Points: {len(amplitudes)}, Optical length: {optical_length}")
+                f"Points: {len(amplitudes)}, T: {T_value} µs, L: {optical_length:.4f} m")
             
         except Exception as e:
             QMessageBox.critical(self, "Error", f"Could not load file:\n{str(e)}")
@@ -722,7 +799,8 @@ class LaserSpectrumApp(QMainWindow):
         smooth_info = f"Enabled (window={laser.smoothing_window})" if laser.smoothing_enabled else "Disabled"
         message = (
             f"Name: {laser.name}\n"
-            f"Optical length: {laser.optical_length}\n"
+            f"T value: {laser.T_value} µs\n"
+            f"Optical length L: {laser.optical_length:.4f} m\n"
             f"File: {laser.file_path}\n"
             f"Data points: {len(laser.amplitudes)}\n"
             f"Normalization: {'Enabled' if laser.normalized else 'Disabled'}\n"
